@@ -15,6 +15,7 @@ class PyTree:
         self.target_dir = os.path.abspath(target_dir)
         self.definitions = {}
         self.calls = {}
+        self.references = {}
         self.file_stats = {}
 
     def get_py_files(self):
@@ -32,6 +33,10 @@ class PyTree:
                     content = f.read()
                     self.file_stats[path] = len(content.splitlines())
                     tree = ast.parse(content, filename=path)
+                    # Names used as a call target are already counted as calls;
+                    # everything else (Thread(target=f), pool.map(f, ...),
+                    # alias = f, @f, callbacks) is a reference, not a call.
+                    call_targets = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
                     for node in ast.walk(tree):
                         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                             if not node.name.startswith('_'):
@@ -39,13 +44,19 @@ class PyTree:
                                 end = getattr(node, 'end_lineno', start)
                                 self.definitions[node.name] = {
                                     'name': node.name, 'path': path, 'line': start,
-                                    'size': end - start + 1, 'async': isinstance(node, ast.AsyncFunctionDef)
+                                    'size': end - start + 1, 'async': isinstance(node, ast.AsyncFunctionDef),
+                                    'decorated': bool(node.decorator_list)
                                 }
                         if isinstance(node, ast.Call):
                             name = node.func.id if isinstance(node.func, ast.Name) else \
                                    getattr(node.func, 'attr', None) if isinstance(node.func, ast.Attribute) else None
                             if name:
                                 self.calls.setdefault(name, []).append({'caller_path': path, 'line': node.lineno})
+                        if id(node) not in call_targets:
+                            ref = node.id if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) else \
+                                  node.attr if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) else None
+                            if ref:
+                                self.references.setdefault(ref, []).append({'caller_path': path, 'line': node.lineno})
             except Exception as e:
                 print(f"{RED}Error parsing {path}: {e}{NC}")
 
@@ -53,9 +64,25 @@ class PyTree:
         data = []
         for func, info in sorted(self.definitions.items(), key=lambda x: x[1]['path']):
             ext_calls = [c for c in self.calls.get(func, []) if c['caller_path'] != info['path']]
+            local_calls = [c for c in self.calls.get(func, []) if c['caller_path'] == info['path']]
             item = info.copy()
             item['external_calls'] = ext_calls
             item['call_count'] = len(ext_calls)
+            item['local_calls'] = local_calls
+            item['local_call_count'] = len(local_calls)
+            refs = self.references.get(func, [])
+            item['references'] = refs
+            item['reference_count'] = len(refs)
+            if ext_calls:
+                item['usage'] = 'external'
+            elif local_calls:
+                item['usage'] = 'local'
+            elif info.get('decorated'):
+                item['usage'] = 'decorated'
+            elif refs:
+                item['usage'] = 'referenced'
+            else:
+                item['usage'] = 'unused'
             data.append(item)
         return data
 
@@ -73,8 +100,14 @@ class PyTree:
                 tag = f"{CYAN}⚡(async){NC} " if item['async'] else ""
                 print(f"  ├── {CYAN}{item['name']}(){NC} {tag}{YELLOW}({item['size']} loc){NC}")
             else:
-                if item['call_count'] == 0:
+                if item['usage'] == 'unused':
                     print(f"  ├── {RED}✘ {item['name']}(){NC} -> {RED}UNUSED{NC}")
+                elif item['usage'] == 'decorated':
+                    print(f"  ├── {CYAN}{item['name']}(){NC} -> {YELLOW}decorated{NC} (registered by framework)")
+                elif item['usage'] == 'local':
+                    print(f"  ├── {CYAN}{item['name']}(){NC} -> {YELLOW}local{NC} ({item['local_call_count']} calls in same file)")
+                elif item['usage'] == 'referenced':
+                    print(f"  ├── {CYAN}{item['name']}(){NC} -> {YELLOW}referenced{NC} ({item['reference_count']} references, not called directly)")
                 else:
                     print(f"  ├── {CYAN}{item['name']}(){NC} -> {YELLOW}{item['call_count']}{NC} calls:")
                     for c in item['external_calls']:
@@ -96,7 +129,7 @@ class PyTree:
                 json.dump(data, f, indent=4, ensure_ascii=False)
         elif ext == 'csv':
             with open(filename, 'w', newline='', encoding='utf-8') as f:
-                csv_data = [{k: v for k, v in d.items() if k != 'external_calls'} for d in data]
+                csv_data = [{k: v for k, v in d.items() if k not in ('external_calls', 'local_calls', 'references')} for d in data]
                 if csv_data:
                     writer = csv.DictWriter(f, fieldnames=csv_data[0].keys())
                     writer.writeheader(); writer.writerows(csv_data)
@@ -122,7 +155,7 @@ class PyTree:
                 if curr: html += "</div></div>"
                 curr = item['path']
                 html += f'<div class="file"><div class="hdr">📂 {os.path.relpath(curr, self.target_dir)}</div><div class="tree">'
-            status = "unused" if item['call_count'] == 0 else "func"
+            status = "unused" if item['usage'] == 'unused' else "func"
             html += f"├── <span class='{status}'>{item['name']}()</span> <span class='loc'>({item['size']} loc)</span>\n"
             for call in item['external_calls']:
                 html += f"│   └── used in {os.path.relpath(call['caller_path'], self.target_dir)}:{call['line']}\n"
