@@ -11,7 +11,7 @@ A powerful Python utility that analyzes and visualizes the structure of your Pyt
 - 🎨 **Multiple Output Formats**: Terminal output, JSON, CSV, and HTML reports
 - 💾 **Detailed Metrics**: Displays Lines of Code (LOC) for each function and file
 - 🤖 **System Aware**: Shows the current OS and Python version in the header
-- 🔄 **Reverse Analysis**: Identify unused functions or see which files call each function
+- 🔄 **Reverse Analysis**: Classify every public function by how it is used — external, local, decorated, referenced or genuinely unused
 
 ## 🚀 Installation
 
@@ -51,7 +51,7 @@ pytree -d ./src
 
 ### 🔄 Reverse Analysis
 
-See which functions are unused or track all external calls to each function:
+See how each function is used, or track all external calls to it:
 ```bash
 pytree --reverse
 ```
@@ -61,9 +61,14 @@ Or:
 pytree -r
 ```
 
-**Output highlights:**
-- Functions with ✘ and `UNUSED` are never called by other files
-- Functions with call counts show exactly how many external files call them
+**Usage classification:**
+- `N calls:` — called from other files, with the exact locations
+- `local` — called only within the same file
+- `decorated` — has a decorator, so a framework registers and calls it (Flask routes, CLI commands, event handlers, test fixtures)
+- `referenced` — passed as a value instead of called directly (`Thread(target=f)`, `pool.map(f, ...)`, returned in tuples, assigned to handlers)
+- ✘ `UNUSED` — none of the above: genuinely dead code
+
+This keeps framework entry points and same-file helpers from drowning the real dead code in noise — on a Flask backend, only truly unreferenced functions end up `UNUSED`.
 
 ### 📤 Export Reports
 
@@ -113,7 +118,12 @@ PyTree Engine @ Linux | Python v3.11.5
   │   └── ./main.py:24
   │   └── ./app/worker.py:45
   │   └── ./utils/bootstrap.py:12
-  ├── run_worker() -> ✘ UNUSED
+  ├── run_worker() -> referenced (2 references)
+  ├── helper() -> local (4 calls in same file)
+  ├── old_function() -> ✘ UNUSED
+
+📂 ./app/routes.py [80 lines]
+  ├── home() -> decorated (registered by framework)
 
 📂 ./utils/logger.py [30 lines]
   ├── log_event() -> 7 calls:
